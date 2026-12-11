@@ -41,11 +41,22 @@ st.markdown("""
 <style>
 [data-testid="stSidebar"] { background-color: #0f172a; }
 [data-testid="stSidebar"] * { color: #e2e8f0 !important; }
+[data-testid="stSidebar"] [data-testid="stSelectbox"] [role="group"] { background-color:#1e293b !important; border-color:#475569 !important; }
+[data-testid="stSidebar"] [data-testid="stSelectbox"] input { color:#e2e8f0 !important; -webkit-text-fill-color:#e2e8f0 !important; background:transparent !important; }
+[data-testid="stSidebar"] [data-testid="stSelectbox"] button { color:#e2e8f0 !important; }
+[data-testid="stSidebar"] [data-baseweb="select"] > div { background-color:#1e293b !important; border-color:#475569 !important; }
+[data-testid="stSidebar"] [data-baseweb="select"] * { color:#e2e8f0 !important; -webkit-text-fill-color:#e2e8f0 !important; }
+[data-testid="stSidebar"] [data-baseweb="select"] svg { fill:#e2e8f0 !important; }
+[data-testid="stSidebar"] [data-testid="stSelectbox"] input { caret-color: transparent !important; cursor: pointer !important; }
 [data-testid="metric-container"] { background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:16px; }
 .hash-box { font-family:monospace; font-size:13px; background:#1e293b; color:#7dd3fc; padding:12px 16px; border-radius:8px; word-break:break-all; }
 .resultado-valido   { background:#dcfce7; border-left:4px solid #16a34a; padding:16px; border-radius:0 8px 8px 0; }
 .resultado-invalido { background:#fee2e2; border-left:4px solid #dc2626; padding:16px; border-radius:0 8px 8px 0; }
 .resultado-neutro   { background:#fef9c3; border-left:4px solid #ca8a04; padding:16px; border-radius:0 8px 8px 0; }
+.resultado-valido, .resultado-valido * { color:#14532d !important; }
+.resultado-invalido, .resultado-invalido * { color:#7f1d1d !important; }
+.resultado-neutro, .resultado-neutro * { color:#713f12 !important; }
+[data-testid="metric-container"], [data-testid="metric-container"] * { color:#0f172a !important; }
 .badge-confirmado { background:#dcfce7; color:#166534; padding:3px 10px; border-radius:12px; font-size:12px; }
 .badge-pendiente  { background:#fef9c3; color:#854d0e; padding:3px 10px; border-radius:12px; font-size:12px; }
 .badge-simulado   { background:#e0f2fe; color:#075985; padding:3px 10px; border-radius:12px; font-size:12px; }
@@ -105,8 +116,19 @@ def certificar_y_registrar(datos: dict) -> dict:
     }
     guardar_registro(registro)
     return {"registro": registro, "ots_bytes": r_ots["ots_bytes"], "qr_png": qr_png,
-            "avisos": [m for m in (r_ots.get("error"), r_ipfs.get("error")) if m],
+            "avisos": [m for m in ((f"Sello enviado a: {r_ots.get('calendario_usado')}" if r_ots["estado"] == "PENDIENTE"
+                                    else r_ots.get("error")), r_ipfs.get("error")) if m],
             "url_ipfs": r_ipfs.get("url_ipfs", "")}
+
+
+def parsear_qr(texto: str) -> dict:
+    """Lee el contenido del QR (SORTEO:...|HASH:...|IPFS:...|VERIFY:...). Devuelve {} si no tiene ese formato."""
+    campos = {}
+    for parte in (texto or "").strip().split("|"):
+        if ":" in parte:
+            clave, valor = parte.split(":", 1)
+            campos[clave.strip().upper()] = valor.strip()
+    return campos if campos.get("HASH") else {}
 
 
 def mostrar_hash(hash_hex: str):
@@ -223,19 +245,37 @@ if pantalla == "Certificar sorteo":
             hora = st.time_input("Hora del sorteo (UTC) *", value=time(15, 0))
             numeros = st.text_input("Números ganadores * (separados por coma)", value="02,07,11,24,31,38")
         st.divider()
-        confirma = st.checkbox("Confirmo que los datos son correctos y autorizo el sellado", key="confirma_manual")
-        if st.button("🔐 Certificar este sorteo", type="primary", use_container_width=True):
+        if st.button("📝 Revisar datos", type="primary", use_container_width=True):
             datos = {"sorteo_id": sorteo_id, "operador_id": operador_id, "region": region,
                      "fecha_sorteo": datetime.combine(fecha, hora).replace(tzinfo=timezone.utc).isoformat(),
                      "tipo_juego": tipo_juego, "numeros_ganadores": numeros}
+            st.session_state.pop("pendiente_sellado", None)
             if validar_datos(datos):
                 st.error(AVISO_CAMPOS)          # no se genera hash ni registro (TC08)
-            elif not confirma:
-                st.warning("Debes confirmar los datos antes de sellar.")
             else:
                 try:
+                    st.session_state["pendiente_sellado"] = {"datos": datos, "previo": certificar_sorteo(datos)}
+                except ValueError as e:
+                    st.error(f"Datos no válidos: {e}")
+        pendiente = st.session_state.get("pendiente_sellado")
+        if pendiente:
+            st.markdown("### Confirmación")
+            st.info("Revisa la cadena canónica y su hash. Una vez sellado en Bitcoin, el registro **no puede eliminarse**.")
+            st.markdown("**Cadena canónica que se va a certificar**")
+            st.code(pendiente["previo"]["cadena_canonica"], language=None)
+            st.markdown("**Hash SHA-256**")
+            mostrar_hash(pendiente["previo"]["hash_sha256"])
+            confirma = st.checkbox("Confirmo que los datos son correctos y autorizo el sellado", key="confirma_manual")
+            col_ok, col_no = st.columns(2)
+            sellar = col_ok.button("🔐 Confirmar y sellar", type="primary", disabled=not confirma, use_container_width=True)
+            if col_no.button("Cancelar", use_container_width=True):
+                st.session_state.pop("pendiente_sellado", None)
+                st.rerun()
+            if sellar:
+                try:
                     with st.spinner("Procesando certificación..."):
-                        res = certificar_y_registrar(datos)
+                        res = certificar_y_registrar(pendiente["datos"])
+                    st.session_state.pop("pendiente_sellado", None)
                     mostrar_resultado_certificacion(res)
                 except ValueError as e:
                     st.error(f"Datos no válidos: {e}")
@@ -259,7 +299,21 @@ elif pantalla == "Verificar integridad":
         else:
             etiquetas = [f"{r.sorteo_id} · {r.hash_sha256[:10]}… · {r.timestamp_certificacion}"
                          for r in df_log.itertuples()]
-            idx = st.selectbox("Registro certificado", range(len(etiquetas)),
+            texto_qr = st.text_area("Contenido del QR (opcional)", height=70,
+                                    placeholder="SORTEO:...|HASH:...|IPFS:...|VERIFY:...  (pega el texto que lee el escáner)")
+            qr = parsear_qr(texto_qr)
+            idx_qr = 0
+            if texto_qr.strip() and not qr:
+                st.warning("El contenido pegado no tiene el formato del QR del sistema.")
+            elif qr:
+                coincidencias = df_log.index[df_log["hash_sha256"] == qr["HASH"]].tolist()
+                if coincidencias:
+                    idx_qr = int(df_log.index.get_loc(coincidencias[0]))
+                    st.success(f"El hash del QR corresponde al registro {df_log.iloc[idx_qr]['sorteo_id']}. "
+                               "Falta comprobar que los datos publicados dan ese mismo hash.")
+                else:
+                    st.error("El hash del QR no figura en el log maestro.")
+            idx = st.selectbox("Registro certificado", range(len(etiquetas)), index=idx_qr,
                                format_func=lambda i: etiquetas[i])
             reg = df_log.iloc[idx].to_dict()
             st.markdown("**Hash SHA-256 registrado en el log maestro:**")
